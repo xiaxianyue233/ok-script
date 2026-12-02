@@ -11,10 +11,11 @@ opens its settings. Tabs above the list filter by kind and by the tasks'
 import threading
 import time
 
-from PySide6.QtCore import QCoreApplication, QEvent, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QFontMetrics
-from PySide6.QtWidgets import (QAbstractItemView, QFrame, QHBoxLayout, QHeaderView, QLabel, QMenu, QPushButton,
-                               QScrollArea, QSizePolicy, QTableWidgetItem, QVBoxLayout,
+from PySide6.QtCore import QCoreApplication, QEasingCurve, QEvent, QPoint, QPropertyAnimation, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QCursor, QFontMetrics, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QFrame, QGraphicsDropShadowEffect,
+                               QGraphicsOpacityEffect, QHBoxLayout, QHeaderView, QLabel, QMenu,
+                               QPushButton, QScrollArea, QSizePolicy, QTableWidgetItem, QVBoxLayout,
                                QWidget)
 
 from ok import Logger, og
@@ -47,6 +48,94 @@ KIND_ALL = "all"
 KIND_ONETIME = "onetime"
 KIND_TRIGGER = "trigger"
 GROUP_PREFIX = "group:"
+TASK_ROW_MIME = "application/x-ok-task-row"
+
+
+DRAG_SLIDE_DURATION_MS = 160
+DRAG_SETTLE_DURATION_MS = 140
+
+
+def compute_drag_slot_for_y(slot_ys, row_height: int, ghost_center_y: float) -> int:
+    """Return the target visible slot index for a dragged ghost card's vertical center."""
+    if not slot_ys:
+        return 0
+    for idx, top_y in enumerate(slot_ys):
+        if ghost_center_y < top_y + row_height * 0.5:
+            return idx
+    return len(slot_ys) - 1
+
+
+def displaced_slot_index(orig_idx: int, drag_origin_idx: int, drag_target_idx: int) -> int:
+    """Compute where a non-dragged sibling row should slide during a live drag."""
+    if drag_target_idx < drag_origin_idx:
+        if drag_target_idx <= orig_idx < drag_origin_idx:
+            return orig_idx + 1
+    elif drag_target_idx > drag_origin_idx:
+        if drag_origin_idx < orig_idx <= drag_target_idx:
+            return orig_idx - 1
+    return orig_idx
+
+
+def move_to_visible_slot(all_items, dragged_item, visible_items, target_visible_idx: int):
+    """Move ``dragged_item`` inside ``all_items`` to occupy ``target_visible_idx`` among ``visible_items``."""
+    if dragged_item not in all_items or dragged_item not in visible_items:
+        return list(all_items)
+    origin_visible_idx = visible_items.index(dragged_item)
+    target = max(0, min(target_visible_idx, len(visible_items) - 1))
+    if target == origin_visible_idx:
+        return list(all_items)
+    # Moving down inserts *after* the target slot's current occupant (idx + 1); moving up inserts *before* it.
+    insert_idx = target + 1 if target > origin_visible_idx else target
+    return compute_reordered_list(all_items, dragged_item, visible_items, insert_idx)
+
+
+def task_order_key(task) -> str:
+    """Stable identifier for persisting a task's user-defined display order."""
+    cls = type(task)
+    module = getattr(cls, '__module__', '') or ''
+    qualname = getattr(cls, '__qualname__', cls.__name__)
+    base = f'{module}.{qualname}' if module else qualname
+    if getattr(task, 'is_custom', False):
+        return f'{base}:{getattr(task, "name", "")}'
+    return base
+
+
+def apply_saved_order(tasks, saved_keys):
+    """Reorder ``tasks`` according to ``saved_keys``, keeping unknown tasks at the end."""
+    items = list(tasks)
+    if not saved_keys:
+        return items
+    rank = {key: idx for idx, key in enumerate(saved_keys)}
+    fallback_start = len(rank)
+    indexed = list(enumerate(items))
+    indexed.sort(key=lambda pair: (rank.get(task_order_key(pair[1]), fallback_start + pair[0]), pair[0]))
+    return [task for _, task in indexed]
+
+
+def compute_reordered_list(all_items, dragged_item, visible_items, insert_visible_idx: int):
+    """Move ``dragged_item`` inside ``all_items`` based on a drop slot among ``visible_items``.
+
+    Preserves the relative order of hidden (filtered-out) items.
+    """
+    if dragged_item not in all_items or not visible_items:
+        return list(all_items)
+    result = list(all_items)
+    clamped = max(0, min(insert_visible_idx, len(visible_items)))
+    if clamped < len(visible_items):
+        anchor = visible_items[clamped]
+        if anchor is dragged_item:
+            return result
+        result.remove(dragged_item)
+        target_idx = result.index(anchor)
+        result.insert(target_idx, dragged_item)
+    else:
+        anchor = visible_items[-1]
+        if anchor is dragged_item:
+            return result
+        result.remove(dragged_item)
+        target_idx = result.index(anchor) + 1
+        result.insert(target_idx, dragged_item)
+    return result
 
 
 def _t(context: str, text: str) -> str:
@@ -259,17 +348,29 @@ class TaskIconTile(QLabel):
 
 
 class TaskRow(QFrame):
-    """One task: tile, name, description, status and its run button or switch."""
+    """One task: drag handle, tile, name, description, status and its run button or switch."""
 
     picked = Signal(object)
+    move_requested = Signal(object, str)
+    context_menu_requested = Signal(object, QPoint)
 
     def __init__(self, task, is_trigger: bool, parent=None):
         super().__init__(parent)
         self.task = task
         self.is_trigger = is_trigger
+        self._press_global_pos = None
+        self._press_local_y = 0.0
+        self._dragging = False
         self.setFixedHeight(ROW_HEIGHT)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setProperty("selected", False)
+        self.setProperty("dragging", False)
+
+        self.drag_handle = QLabel("⋮⋮", self)
+        self.drag_handle.setObjectName("dragHandle")
+        self.drag_handle.setFixedWidth(12)
+        self.drag_handle.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.drag_handle.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
 
         self.tile = TaskIconTile(task, is_trigger=is_trigger)
         self._name = display_name(task)
@@ -296,8 +397,9 @@ class TaskRow(QFrame):
         text.addStretch(1)
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(10, 0, 10, 0)
-        layout.setSpacing(12)
+        layout.setContentsMargins(6, 0, 10, 0)
+        layout.setSpacing(10)
+        layout.addWidget(self.drag_handle)
         layout.addWidget(self.tile)
         layout.addLayout(text, 1)
         layout.addWidget(self.status_pill)
@@ -362,19 +464,307 @@ class TaskRow(QFrame):
             start_task(task, self)
         self.refresh()
 
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._press_global_pos = event.globalPosition().toPoint()
+            self._press_local_y = float(event.position().y())
+            self._dragging = False
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if event.buttons() & Qt.MouseButton.LeftButton:
+            gpos = event.globalPosition().toPoint()
+            container = self.parentWidget()
+            if not self._dragging and self._press_global_pos is not None:
+                if (gpos - self._press_global_pos).manhattanLength() >= QApplication.startDragDistance():
+                    if isinstance(container, _TaskListContainer) and container.begin_drag(self, gpos, self._press_local_y):
+                        self._dragging = True
+                        return
+            elif self._dragging and isinstance(container, _TaskListContainer):
+                container.update_drag(gpos)
+                return
+        super().mouseMoveEvent(event)
+
     def mouseReleaseEvent(self, event) -> None:
+        was_dragging = self._dragging
+        self._press_global_pos = None
+        self._dragging = False
+        if was_dragging:
+            container = self.parentWidget()
+            if isinstance(container, _TaskListContainer):
+                container.end_drag(event.globalPosition().toPoint())
+            event.accept()
+            return
         if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.position().toPoint()):
             self.picked.emit(self.task)
         super().mouseReleaseEvent(event)
 
+    def keyPressEvent(self, event) -> None:
+        if self._dragging and event.key() == Qt.Key.Key_Escape:
+            self._dragging = False
+            self._press_global_pos = None
+            container = self.parentWidget()
+            if isinstance(container, _TaskListContainer):
+                container.cancel_drag()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def contextMenuEvent(self, event) -> None:
+        self.context_menu_requested.emit(self, event.globalPos())
+
+
+class _FloatingTaskGhost(QWidget):
+    """Elevated floating preview card that follows the cursor during live drag reordering."""
+
+    def __init__(self, pixmap: QPixmap, parent=None):
+        super().__init__(parent)
+        self._pixmap = pixmap
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.resize(pixmap.deviceIndependentSize().toSize())
+        shadow = QGraphicsDropShadowEffect(self)
+        shadow.setBlurRadius(22)
+        shadow.setOffset(0, 6)
+        shadow.setColor(QColor(0, 0, 0, 88))
+        self.setGraphicsEffect(shadow)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        surface = QColor(theme.color("surface"))
+        surface.setAlpha(242)
+        painter.setBrush(surface)
+        accent = QColor(theme.color("accent"))
+        accent.setAlpha(185)
+        painter.setPen(QPen(accent, 1.4))
+        painter.drawRoundedRect(rect, 10.0, 10.0)
+        painter.drawPixmap(0, 0, self._pixmap)
+        painter.end()
+
+
+class _TaskListContainer(QWidget):
+    """Scroll container with 60fps live animated drag-reorder, elevated ghost card, and smooth edge scroll."""
+
+    def __init__(self, section: "TaskSection", parent=None):
+        super().__init__(parent)
+        self._section = section
+        self.setObjectName("scrollContents")
+        self._drag_row = None
+        self._drag_visible = []
+        self._drag_origin_idx = -1
+        self._drag_target_idx = -1
+        self._slot_ys = []
+        self._slot_x = 0
+        self._slot_w = 0
+        self._grab_offset_y = 0.0
+        self._ghost = None
+        self._settle_anim = None
+        self._row_anims = {}
+        self._settling = False
+        self._scroll_timer = QTimer(self)
+        self._scroll_timer.setInterval(16)
+        self._scroll_timer.timeout.connect(self._on_auto_scroll_tick)
+
+    def is_dragging(self) -> bool:
+        return self._drag_row is not None
+
+    def begin_drag(self, row: TaskRow, global_pos: QPoint, grab_offset_y: float) -> bool:
+        if self._drag_row is not None or self._settling:
+            return False
+        visible = [r for r in self._section.rows if not r.isHidden()]
+        if len(visible) < 2 or row not in visible:
+            return False
+
+        self._drag_row = row
+        self._drag_visible = list(visible)
+        self._drag_origin_idx = visible.index(row)
+        self._drag_target_idx = self._drag_origin_idx
+        self._slot_ys = [r.y() for r in visible]
+        self._slot_x = visible[0].x()
+        self._slot_w = visible[0].width()
+        self._grab_offset_y = grab_offset_y
+
+        # Render the elevated ghost BEFORE hiding the source row's opacity
+        grabbed = row.grab()
+        self._ghost = _FloatingTaskGhost(grabbed, self)
+        self._ghost.move(row.pos())
+        self._ghost.show()
+        self._ghost.raise_()
+
+        # Keep source row alive (so Qt preserves mouse grab) while visually invisible
+        opacity = QGraphicsOpacityEffect(row)
+        opacity.setOpacity(0.0)
+        row.setGraphicsEffect(opacity)
+        row.setCursor(Qt.CursorShape.ClosedHandCursor)
+
+        self._scroll_timer.start()
+        self.update_drag(global_pos)
+        self.update()
+        return True
+
+    def update_drag(self, global_pos: QPoint) -> None:
+        if self._drag_row is None or self._ghost is None or self._settling:
+            return
+        local_pos = self.mapFromGlobal(global_pos)
+        min_y = self._slot_ys[0] - 4
+        max_y = self._slot_ys[-1] + 4
+        ghost_y = max(min_y, min(max_y, local_pos.y() - self._grab_offset_y))
+        self._ghost.move(self._slot_x, int(round(ghost_y)))
+
+        ghost_center = ghost_y + ROW_HEIGHT * 0.5
+        new_target = compute_drag_slot_for_y(self._slot_ys, ROW_HEIGHT, ghost_center)
+        if new_target != self._drag_target_idx:
+            self._drag_target_idx = new_target
+            self._animate_siblings()
+            self.update()
+
+    def _animate_siblings(self) -> None:
+        for orig_idx, row in enumerate(self._drag_visible):
+            if row is self._drag_row:
+                continue
+            slot = displaced_slot_index(orig_idx, self._drag_origin_idx, self._drag_target_idx)
+            target_pos = QPoint(self._slot_x, self._slot_ys[slot])
+            prev = self._row_anims.pop(row, None)
+            if prev is not None:
+                prev.stop()
+                prev.deleteLater()
+            if row.pos() == target_pos:
+                continue
+            anim = QPropertyAnimation(row, b"pos", self)
+            anim.setDuration(DRAG_SLIDE_DURATION_MS)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            anim.setStartValue(row.pos())
+            anim.setEndValue(target_pos)
+            self._row_anims[row] = anim
+            anim.start()
+
+    def _on_auto_scroll_tick(self) -> None:
+        if self._drag_row is None or self._settling:
+            self._scroll_timer.stop()
+            return
+        scroll = self._section.scroll
+        gpos = QCursor.pos()
+        viewport_y = scroll.viewport().mapFromGlobal(gpos).y()
+        vh = scroll.viewport().height()
+        bar = scroll.verticalScrollBar()
+        margin = 36
+        delta = 0
+        if viewport_y < margin:
+            ratio = (margin - max(0, viewport_y)) / margin
+            delta = -max(3, int(round(14 * ratio)))
+        elif viewport_y > vh - margin:
+            ratio = (min(vh, viewport_y) - (vh - margin)) / margin
+            delta = max(3, int(round(14 * ratio)))
+        if delta != 0:
+            old_val = bar.value()
+            bar.setValue(old_val + delta)
+            if bar.value() != old_val:
+                self.update_drag(gpos)
+
+    def end_drag(self, global_pos: QPoint = None, *, animate: bool = True) -> None:
+        if self._drag_row is None or self._settling:
+            return
+        if global_pos is not None:
+            self.update_drag(global_pos)
+        self._scroll_timer.stop()
+        self._settling = True
+
+        target_pos = QPoint(self._slot_x, self._slot_ys[self._drag_target_idx])
+        if (not animate) or self._ghost is None or (self._ghost.pos() - target_pos).manhattanLength() <= 2:
+            self._finish_drag_commit(commit=True)
+            return
+
+        anim = QPropertyAnimation(self._ghost, b"pos", self)
+        anim.setDuration(DRAG_SETTLE_DURATION_MS)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.setStartValue(self._ghost.pos())
+        anim.setEndValue(target_pos)
+        anim.finished.connect(lambda: self._finish_drag_commit(commit=True))
+        self._settle_anim = anim
+        anim.start()
+
+    def cancel_drag(self) -> None:
+        if self._drag_row is None:
+            return
+        self._scroll_timer.stop()
+        if self._settle_anim is not None:
+            self._settle_anim.stop()
+            self._settle_anim.deleteLater()
+            self._settle_anim = None
+        self._drag_target_idx = self._drag_origin_idx
+        self._finish_drag_commit(commit=False)
+
+    def _finish_drag_commit(self, commit: bool) -> None:
+        drag_row = self._drag_row
+        visible = list(self._drag_visible)
+        target_idx = self._drag_target_idx
+        origin_idx = self._drag_origin_idx
+
+        for anim in self._row_anims.values():
+            anim.stop()
+            anim.deleteLater()
+        self._row_anims.clear()
+
+        if self._settle_anim is not None:
+            self._settle_anim.deleteLater()
+            self._settle_anim = None
+
+        if self._ghost is not None:
+            self._ghost.hide()
+            self._ghost.deleteLater()
+            self._ghost = None
+
+        if drag_row is not None:
+            drag_row.setGraphicsEffect(None)
+            drag_row.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        self._drag_row = None
+        self._drag_visible = []
+        self._drag_origin_idx = -1
+        self._drag_target_idx = -1
+        self._slot_ys = []
+        self._settling = False
+
+        if commit and drag_row is not None and target_idx != origin_idx:
+            self._section.reorder_row_to_visible_slot(drag_row, visible, target_idx)
+
+        if self.layout() is not None:
+            self.layout().activate()
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if self._drag_row is not None and 0 <= self._drag_target_idx < len(self._slot_ys):
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            slot_rect = QRectF(
+                self._slot_x + 1.0,
+                self._slot_ys[self._drag_target_idx] + 2.0,
+                max(20.0, self._slot_w - 2.0),
+                ROW_HEIGHT - 4.0,
+            )
+            fill = QColor(theme.color("accent"))
+            fill.setAlpha(24)
+            border = QColor(theme.color("accent"))
+            border.setAlpha(120)
+            pen = QPen(border, 1.5, Qt.PenStyle.DashLine)
+            painter.setPen(pen)
+            painter.setBrush(fill)
+            painter.drawRoundedRect(slot_rect, 10.0, 10.0)
+            painter.end()
+
 
 class TaskSection(Card):
-    """A collapsible card listing task rows; the rows scroll inside it."""
+    """A collapsible card listing task rows; the rows scroll inside it and support smooth drag reordering."""
 
     toggled = Signal(bool)
+    reordered = Signal(list)
 
-    def __init__(self, title: str, icon_name, parent=None):
+    def __init__(self, title: str, icon_name, parent=None, *, kind: str = KIND_ONETIME):
         super().__init__(parent)
+        self.kind = kind
         self.rows = []
         self.shown = 0
         self._expanded = True
@@ -405,13 +795,12 @@ class TaskSection(Card):
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        contents = QWidget()
-        contents.setObjectName("scrollContents")
-        self.rows_layout = QVBoxLayout(contents)
+        self.rows_container = _TaskListContainer(self)
+        self.rows_layout = QVBoxLayout(self.rows_container)
         self.rows_layout.setContentsMargins(6, 6, 6, 6)
         self.rows_layout.setSpacing(2)
         self.rows_layout.addStretch(1)
-        self.scroll.setWidget(contents)
+        self.scroll.setWidget(self.rows_container)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -422,6 +811,7 @@ class TaskSection(Card):
         self._refresh_icons()
 
     def set_rows(self, rows) -> None:
+        self.rows_container.cancel_drag()
         for row in self.rows:
             self.rows_layout.removeWidget(row)
             row.setParent(None)
@@ -431,6 +821,36 @@ class TaskSection(Card):
             self.rows_layout.insertWidget(self.rows_layout.count() - 1, row)
         self.shown = len(self.rows)
         self.count_label.setText(str(len(self.rows)))
+
+    def apply_row_order(self, new_rows) -> None:
+        if new_rows == self.rows:
+            return
+        self.rows = list(new_rows)
+        for row in self.rows:
+            self.rows_layout.removeWidget(row)
+        for row in self.rows:
+            self.rows_layout.insertWidget(self.rows_layout.count() - 1, row)
+        self.reordered.emit(list(self.rows))
+
+    def reorder_row(self, dragged_row: TaskRow, visible_rows, insert_visible_idx: int) -> None:
+        new_rows = compute_reordered_list(self.rows, dragged_row, visible_rows, insert_visible_idx)
+        self.apply_row_order(new_rows)
+
+    def reorder_row_to_visible_slot(self, dragged_row: TaskRow, visible_rows, target_visible_idx: int) -> None:
+        new_rows = move_to_visible_slot(self.rows, dragged_row, visible_rows, target_visible_idx)
+        self.apply_row_order(new_rows)
+
+    def move_row_action(self, row: TaskRow, action: str) -> None:
+        visible = [r for r in self.rows if not r.isHidden()]
+        if row not in visible:
+            return
+        idx = visible.index(row)
+        if action == "top":
+            self.reorder_row_to_visible_slot(row, visible, 0)
+        elif action == "up" and idx > 0:
+            self.reorder_row_to_visible_slot(row, visible, idx - 1)
+        elif action == "down" and idx < len(visible) - 1:
+            self.reorder_row_to_visible_slot(row, visible, idx + 1)
 
     def set_count_text(self, text: str) -> None:
         if self.count_label.text() != text:
@@ -607,9 +1027,13 @@ class TaskDetail(QWidget):
         description = _app_tr(getattr(task, 'description', '') or '')
         self.description_label.setText(description)
         self.description_label.setVisible(bool(description))
-        if self.form is not None:
-            self.form.setParent(None)
-            self.form.deleteLater()
+        old_form, self.form = self.form, None
+        if old_form is not None:
+            try:
+                old_form.setParent(None)
+                old_form.deleteLater()
+            except RuntimeError:
+                pass
         self.form = ConfigForm(task, task.config, task.default_config, task.config_description, task.config_type)
         self.form_scroll.setWidget(self.form)
         self.instructions_button.setVisible(bool(getattr(task, 'instructions', None)))
@@ -639,6 +1063,9 @@ class TaskDetail(QWidget):
         if running and not self._was_running:
             # The selected task just started: follow it on the Info tab.
             self._open_tab("info")
+        elif (not running) and self._was_running and not bool(task.paused):
+            # Task just stopped: return to Settings so the user can edit parameters immediately.
+            self._open_tab("settings")
         self._was_running = running
         has_info = self._has_info()
         self.tabs.item("info").setVisible(has_info)
@@ -710,7 +1137,10 @@ class TaskDetail(QWidget):
             return
         self.task.config.reset_to_default()
         if self.form is not None:
-            self.form.update_config()
+            try:
+                self.form.update_config()
+            except RuntimeError:
+                self.show_task(self.task, self.is_trigger)
 
     def _create_shortcut(self) -> None:
         if self.task is not None:
@@ -764,20 +1194,34 @@ class TasksPage(QWidget):
         self.groups = {}
         self.selected_task = None
 
-        self.state = Config(self.state_name, {"filter": KIND_ALL})
+        self.state = Config(self.state_name, {
+            "filter": KIND_ALL,
+            "onetime_order": [],
+            "trigger_order": [],
+            "hidden_tasks": [],
+        })
         self.title_label = Label(title or _t("MainWindow", "Tasks"), "display")
         self.filter_tabs = TabStrip()
         self.filter_tabs.current_changed.connect(self._on_filter_changed)
+        self.hidden_button = Button("", "layers", "subtle", "small")
+        self.hidden_button.setToolTip("查看并恢复已隐藏的功能模块")
+        self.hidden_button.clicked.connect(self._show_hidden_menu)
+        self.hidden_button.hide()
         top = QHBoxLayout()
         top.setSpacing(16)
         top.addWidget(self.title_label)
         top.addWidget(self.filter_tabs)
         top.addStretch(1)
+        top.addWidget(self.hidden_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self.onetime_section = TaskSection(_t("TasksPage", "On-demand"), task_category_icon(KIND_ONETIME, "bolt"))
-        self.trigger_section = TaskSection(_t("TasksPage", "Triggers"), task_category_icon(KIND_TRIGGER, "timer"))
+        self.onetime_section = TaskSection(
+            _t("TasksPage", "On-demand"), task_category_icon(KIND_ONETIME, "bolt"), kind=KIND_ONETIME)
+        self.trigger_section = TaskSection(
+            _t("TasksPage", "Triggers"), task_category_icon(KIND_TRIGGER, "timer"), kind=KIND_TRIGGER)
         self.onetime_section.toggled.connect(lambda _on: self._layout_sections())
         self.trigger_section.toggled.connect(lambda _on: self._layout_sections())
+        self.onetime_section.reordered.connect(lambda rows: self._on_section_reordered(KIND_ONETIME, rows))
+        self.trigger_section.reordered.connect(lambda rows: self._on_section_reordered(KIND_TRIGGER, rows))
         self.list_column = QVBoxLayout()
         self.list_column.setSpacing(12)
         self.list_column.addWidget(self.onetime_section, 1)
@@ -823,7 +1267,9 @@ class TasksPage(QWidget):
         return visible_tasks(og.executor, getattr(og, 'task_manager', None))
 
     def refresh_tasks(self) -> None:
-        self.onetime_tasks, self.trigger_tasks = self.collect_tasks()
+        raw_onetime, raw_triggers = self.collect_tasks()
+        self.onetime_tasks = apply_saved_order(raw_onetime, self.state.get("onetime_order") or [])
+        self.trigger_tasks = apply_saved_order(raw_triggers, self.state.get("trigger_order") or [])
         self.rows = {}
         onetime_rows = [self._make_row(task, False) for task in self.onetime_tasks]
         trigger_rows = [self._make_row(task, True) for task in self.trigger_tasks]
@@ -839,28 +1285,138 @@ class TasksPage(QWidget):
     def _make_row(self, task, is_trigger: bool) -> TaskRow:
         row = TaskRow(task, is_trigger)
         row.picked.connect(self.select_task)
+        row.move_requested.connect(self._on_row_move_requested)
+        row.context_menu_requested.connect(self._show_row_context_menu)
         self.rows[task] = row
         return row
+
+    def _hidden_key_set(self) -> set:
+        raw = self.state.get("hidden_tasks") or []
+        return set(raw)
+
+    def _hidden_task_objects(self):
+        hidden = self._hidden_key_set()
+        if not hidden:
+            return []
+        return [t for t in (self.onetime_tasks + self.trigger_tasks) if task_order_key(t) in hidden]
+
+    def hide_task(self, task) -> None:
+        key = task_order_key(task)
+        current = list(self.state.get("hidden_tasks") or [])
+        if key not in current:
+            current.append(key)
+            self.state["hidden_tasks"] = current
+        self._build_filters()
+        self._apply_filter()
+
+    def unhide_task(self, task) -> None:
+        key = task_order_key(task)
+        current = [k for k in (self.state.get("hidden_tasks") or []) if k != key]
+        self.state["hidden_tasks"] = current
+        self._build_filters()
+        self._apply_filter()
+        if task in self.rows and not self.rows[task].isHidden():
+            self.select_task(task)
+
+    def unhide_all_tasks(self) -> None:
+        if self.state.get("hidden_tasks"):
+            self.state["hidden_tasks"] = []
+        self._build_filters()
+        self._apply_filter()
+
+    def _update_hidden_button(self) -> None:
+        hidden_objs = self._hidden_task_objects()
+        count = len(hidden_objs)
+        self.hidden_button.setVisible(count > 0)
+        if count > 0:
+            self.hidden_button.setText(f"已隐藏 ({count})")
+
+    def _populate_hidden_menu(self, menu: QMenu) -> None:
+        hidden_objs = self._hidden_task_objects()
+        for task in hidden_objs:
+            act = menu.addAction(f"恢复：{display_name(task)}")
+            act.triggered.connect(lambda _checked=False, t=task: self.unhide_task(t))
+        if hidden_objs:
+            menu.addSeparator()
+            act_all = menu.addAction("全部恢复显示")
+            act_all.triggered.connect(self.unhide_all_tasks)
+
+    def _show_hidden_menu(self) -> None:
+        if not self._hidden_task_objects():
+            return
+        menu = QMenu(self.hidden_button)
+        self._populate_hidden_menu(menu)
+        menu.exec(self.hidden_button.mapToGlobal(self.hidden_button.rect().bottomLeft()))
+
+    def _show_row_context_menu(self, row: TaskRow, global_pos: QPoint) -> None:
+        menu = QMenu(self)
+        act_top = menu.addAction("置顶")
+        act_up = menu.addAction("上移")
+        act_down = menu.addAction("下移")
+        menu.addSeparator()
+        act_hide = menu.addAction("隐藏该功能")
+        hidden_objs = self._hidden_task_objects()
+        if hidden_objs:
+            sub = menu.addMenu(f"恢复已隐藏功能 ({len(hidden_objs)})")
+            self._populate_hidden_menu(sub)
+        menu.addSeparator()
+        act_reset = menu.addAction("恢复默认排序")
+        chosen = menu.exec(global_pos)
+        if chosen is act_top:
+            self._on_row_move_requested(row, "top")
+        elif chosen is act_up:
+            self._on_row_move_requested(row, "up")
+        elif chosen is act_down:
+            self._on_row_move_requested(row, "down")
+        elif chosen is act_hide:
+            self.hide_task(row.task)
+        elif chosen is act_reset:
+            self._on_row_move_requested(row, "reset")
+
+    def _on_section_reordered(self, kind: str, rows) -> None:
+        tasks = [row.task for row in rows]
+        keys = [task_order_key(task) for task in tasks]
+        if kind == KIND_TRIGGER:
+            self.trigger_tasks = tasks
+            self.state["trigger_order"] = keys
+        else:
+            self.onetime_tasks = tasks
+            self.state["onetime_order"] = keys
+
+    def _on_row_move_requested(self, row: TaskRow, action: str) -> None:
+        section = self.trigger_section if row.is_trigger else self.onetime_section
+        if action == "reset":
+            state_key = "trigger_order" if row.is_trigger else "onetime_order"
+            self.state[state_key] = []
+            self.refresh_tasks()
+            return
+        if action == "hide":
+            self.hide_task(row.task)
+            return
+        section.move_row_action(row, action)
 
     def _build_filters(self) -> None:
         current = self.filter_tabs.current_key() or self.state.get("filter") or KIND_ALL
         self.filter_tabs.blockSignals(True)
         self.filter_tabs.clear()
 
-        both_kinds = bool(self.onetime_tasks) and bool(self.trigger_tasks)
-        groups = task_groups(self.onetime_tasks + self.trigger_tasks)
+        hidden = self._hidden_key_set()
+        vis_onetime = [t for t in self.onetime_tasks if task_order_key(t) not in hidden]
+        vis_triggers = [t for t in self.trigger_tasks if task_order_key(t) not in hidden]
+        both_kinds = bool(vis_onetime) and bool(vis_triggers)
+        groups = task_groups(vis_onetime + vis_triggers)
         self.groups = groups
-        self.filter_tabs.add_tab(KIND_ALL, _t("TasksPage", "All"), len(self.onetime_tasks) + len(self.trigger_tasks),
+        self.filter_tabs.add_tab(KIND_ALL, _t("TasksPage", "All"), len(vis_onetime) + len(vis_triggers),
                                  task_category_icon(KIND_ALL))
         if both_kinds:
-            self.filter_tabs.add_tab(KIND_ONETIME, _t("TasksPage", "On-demand"), len(self.onetime_tasks),
+            self.filter_tabs.add_tab(KIND_ONETIME, _t("TasksPage", "On-demand"), len(vis_onetime),
                                      task_category_icon(KIND_ONETIME, "bolt"))
-            self.filter_tabs.add_tab(KIND_TRIGGER, _t("TasksPage", "Triggers"), len(self.trigger_tasks),
+            self.filter_tabs.add_tab(KIND_TRIGGER, _t("TasksPage", "Triggers"), len(vis_triggers),
                                      task_category_icon(KIND_TRIGGER, "timer"))
         if groups:
             self.filter_tabs.add_separator()
             for name, group_icon in groups.items():
-                count = len([t for t in self.onetime_tasks + self.trigger_tasks
+                count = len([t for t in vis_onetime + vis_triggers
                              if getattr(t, 'group_name', None) == name])
                 resolved = task_category_icon(GROUP_PREFIX + name, group_icon)
                 self.filter_tabs.add_tab(GROUP_PREFIX + name, _app_tr(name), count, resolved)
@@ -868,6 +1424,7 @@ class TasksPage(QWidget):
         keys = self.filter_tabs.keys()
         self.filter_tabs.set_current(current if current in keys else KIND_ALL)
         self.filter_tabs.blockSignals(False)
+        self._update_hidden_button()
 
     # --- filtering and layout -------------------------------------------------
 
@@ -888,12 +1445,13 @@ class TasksPage(QWidget):
         updates_enabled = holder.updatesEnabled()
         holder.setUpdatesEnabled(False)
         sections = (self.onetime_section, self.trigger_section)
+        hidden = self._hidden_key_set()
         try:
             key = self.current_filter()
             for section in sections:
                 shown = 0
                 for row in section.rows:
-                    visible = matches_filter(row.task, key, row.is_trigger)
+                    visible = (task_order_key(row.task) not in hidden) and matches_filter(row.task, key, row.is_trigger)
                     row.setVisible(visible)
                     shown += visible
                 section.shown = shown
@@ -910,7 +1468,7 @@ class TasksPage(QWidget):
                 if section.shown:
                     section.show()
 
-            if self.selected_task in self.rows and self.rows[self.selected_task].isHidden():
+            if self.selected_task is None or (self.selected_task in self.rows and self.rows[self.selected_task].isHidden()):
                 first = next((row for section in sections for row in section.rows if not row.isHidden()), None)
                 if first is not None:
                     section = self.trigger_section if first.is_trigger else self.onetime_section
@@ -921,6 +1479,7 @@ class TasksPage(QWidget):
             for section in sections:
                 if section.shown:
                     self._settle_scrollbars(section.scroll)
+            self._update_hidden_button()
         finally:
             holder.setUpdatesEnabled(updates_enabled)
 
@@ -1006,6 +1565,8 @@ class TasksPage(QWidget):
     def dispose(self) -> None:
         """Unsubscribe from app events before the page is deleted."""
 
+        self.onetime_section.rows_container.cancel_drag()
+        self.trigger_section.rows_container.cancel_drag()
         communicate.task.disconnect(self._on_task_event)
         communicate.task_list_updated.disconnect(self.refresh_tasks)
         self.timer.stop()

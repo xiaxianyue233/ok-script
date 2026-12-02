@@ -395,6 +395,8 @@ TaskRow {{
 }}
 TaskRow:hover {{ background: {control_hover}; }}
 TaskRow[selected="true"] {{ background: {accent_soft}; border-color: {accent_line_soft}; }}
+TaskRow[dragging="true"] {{ background: {control}; border: 1px dashed {accent_line_soft}; }}
+QLabel#dragHandle {{ color: {text_tertiary}; font-size: 13px; background: transparent; }}
 QLabel#taskTile {{
     background: {control_hover};
     border-radius: 9px;
